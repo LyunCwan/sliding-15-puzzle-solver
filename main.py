@@ -1,68 +1,113 @@
 """Exact 15-puzzle solver: bucket A* (deepest first inside each f bucket)
-guided by two readings (identity and transpose) of an additive pattern
-database over the tile groups (1,5,6,9,12), (2,3,4,7,8), (10,11,13,14,15).
+guided by four readings of additive pattern databases.
 
-Each table in table.txt is one group's pattern database stored as the
-residual (table value - group Manhattan sum) // 2, indexed by
-blank + 16*p1 + 256*p2 + 4096*p3 + 65536*p4 + 1048576*p5 where p1..p5 are
-the group tiles' cells, lzma-compressed and base85-encoded.  The heuristic
-of a reading is Manhattan total + 2 * (sum of the three residuals); the
-search uses the larger of the two readings, which never overshoots the
-true number of moves, so the first time the solved board is opened its
-move count is proven fewest.
+Two partitions of the tiles into groups of five are used,
+(1,5,6,9,13)/(2,3,4,7,8)/(10,11,12,14,15) and
+(1,2,5,6,9)/(3,4,7,8,12)/(10,11,13,14,15), each read both as-is and
+transposed (the transpose of the board with tiles relabelled so the goal
+maps to itself).  For one group, table.txt holds, indexed by the five
+tiles' cells p1+16*p2+256*p3+4096*p4+65536*p5, the residual
+(pattern-database value - group Manhattan sum) // 2 minimised over the
+blank's cell.  A reading's bound is Manhattan total + 2 * (sum of its
+three residuals): minimising over the blank can only lower each group's
+exact pattern-database value, the three groups are disjoint so their
+values add without double-counting a move, and the transposed reading
+is the same argument on the transposed board.  Hence every reading, and
+their maximum, never overshoots the true number of moves.
+
+The search expands boards in increasing f = moves made + bound (a child
+whose f drops below the current bucket, possible because the
+blank-minimised bound is not consistent, sends the scan back to that
+bucket), deepest first within an f bucket, and never expands a board
+reached in more moves than a previous visit.  The solved board is
+therefore first opened with the fewest possible moves: any shorter
+solution would have a board on it with f below that count, which would
+have been expanded, and would have produced the solved board with the
+shorter count, first.  Each printed number is proven fewest.
+
+Tables are zlib-compressed and base64-encoded text, unpacked once a run.
 """
 
-import base64
-import lzma
+import binascii
 import os
+import zlib
 
-ADJ = [[(q, 4 * q) for q in (p - 4 if p > 3 else -1, p + 4 if p < 12 else -1,
-                              p - 1 if p % 4 else -1, p + 1 if p % 4 < 3 else -1)
-        if q >= 0] for p in range(16)]
+PARTS = (((1, 5, 6, 9, 13), (2, 3, 4, 7, 8), (10, 11, 12, 14, 15)),
+         ((1, 2, 5, 6, 9), (3, 4, 7, 8, 12), (10, 11, 13, 14, 15)))
 GOAL = sum(t << (4 * i) for i, t in enumerate(list(range(1, 16)) + [0]))
-GROUPS = [(1, 5, 6, 9, 12), (2, 3, 4, 7, 8), (10, 11, 13, 14, 15)]
-
-
-def _transp(p):
-    return (p % 4) * 4 + p // 4
-
-
-TR = [_transp(p) for p in range(16)]
-
-# INFO[tile] = (group, shift) in the identity reading and in the transpose
-# reading; a group's index keeps the blank in its lowest digit, so a move
-# updates every index by the blank's step plus one tile-digit correction.
-INFO = [[0, 0, 0, 0] for _ in range(16)]
-for _gi, _g in enumerate(GROUPS):
-    for _i, _tt in enumerate(_g):
-        INFO[_tt][0] = _gi
-        INFO[_tt][1] = 4 * (_i + 1)
-        _orig = [t for t in range(1, 16) if _transp(t - 1) + 1 == _tt][0]
-        INFO[_orig][2] = _gi
-        INFO[_orig][3] = 4 * (_i + 1)
-INFO = [tuple(e) for e in INFO]
-
+TR = [(p % 4) * 4 + p // 4 for p in range(16)]  # transposed cell
+ORIG = [0] * 16  # tile whose transposed label is the index
+for _t in range(1, 16):
+    ORIG[TR[_t - 1] + 1] = _t
 MD = [[0] * 16 for _ in range(16)]
 for _t in range(1, 16):
     for _p in range(16):
         MD[_t][_p] = abs(_p // 4 - (_t - 1) // 4) + abs(_p % 4 - (_t - 1) % 4)
-DELTA = [[0] * 256 for _ in range(16)]
-for _t in range(1, 16):
-    for _blank in range(16):
-        for _nb in range(16):
-            DELTA[_t][_blank * 16 + _nb] = MD[_t][_blank] - MD[_t][_nb]
 
-BUCKETS = [[[] for _ in range(96)] for _ in range(160)]
-MAXG = [-1] * 160
-TAB = None
+# Buckets indexed by f * 96 + g; reused across boards of a file.
+# Answers here need at most 60 moves, so f and g stay well inside this.
+BUCKETS = [[] for _ in range(192 * 96)]
+MAXG = [-1] * 192
+SEEN = bytearray(192 * 96)
+MOVES = None  # MOVES[blank] = ((nb, 4*nb, move_row), ...)
 
 
 def load_tables():
-    global TAB
-    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "table.txt")
+    """Unpack the six group tables and build per-move update rows.
+
+    A move row for (blank, nb, tile) is a flat tuple
+    (dmanh, tab, didx, dpack, s20, ...) with one group of four per
+    reading: the table of the group the tile belongs to in that
+    reading, the change to that group's table index, the change to the
+    reading's packed index (three 20-bit group indices in one int) and
+    the shift of that group inside the packed index.  Only the moved
+    tile's group changes in each reading, because the tables do not
+    depend on the blank's cell.
+    """
+    global MOVES
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "table.txt")
     with open(path, "rb") as fh:
         lines = fh.read().split()
-    TAB = [lzma.decompress(base64.b85decode(line)) for line in lines]
+    tabs = [zlib.decompress(binascii.a2b_base64(line)) for line in lines]
+    # info[tile][reading] = (table, index shift of tile in its group,
+    #                       shift of the group in the packed index)
+    info = [[None] * 4 for _ in range(16)]
+    for part_i, part in enumerate(PARTS):
+        for tr in (0, 1):
+            reading = 2 * part_i + tr
+            for gi, group in enumerate(part):
+                for i, tt in enumerate(group):
+                    tile = ORIG[tt] if tr else tt
+                    info[tile][reading] = (tabs[3 * part_i + gi], 4 * i,
+                                           20 * gi)
+    info[0] = [(tabs[0], 0, 0)] * 4
+    moves = []
+    for blank in range(16):
+        entries = []
+        for nb in (blank - 4 if blank > 3 else -1,
+                   blank + 4 if blank < 12 else -1,
+                   blank - 1 if blank % 4 else -1,
+                   blank + 1 if blank % 4 < 3 else -1):
+            if nb < 0:
+                continue
+            row = []
+            d_id = blank - nb
+            d_tr = TR[blank] - TR[nb]
+            for tile in range(16):
+                vals = [MD[tile][blank] - MD[tile][nb]]
+                for reading in range(4):
+                    tab, sh, s20 = info[tile][reading]
+                    didx = (d_tr if reading % 2 else d_id) << sh
+                    vals += [tab, didx, didx << s20, s20]
+                row.append(tuple(vals))
+            entries.append((nb, 4 * nb, row))
+        moves.append(tuple(entries))
+    MOVES = moves
+    return tabs
+
+
+TABS = load_tables()
 
 
 def solve(board):
@@ -74,108 +119,133 @@ def solve(board):
         state |= t << (4 * i)
         if t:
             manh += MD[t][i]
-    a = [0, 0, 0]
-    b = [0, 0, 0]
-    for gi, g in enumerate(GROUPS):
-        v = pos[0]
-        for i, tt in enumerate(g):
-            v += pos[tt] << (4 * (i + 1))
-        a[gi] = v
-        v = TR[pos[0]]
-        for i, tt in enumerate(g):
-            orig = [t for t in range(1, 16) if _transp(t - 1) + 1 == tt][0]
-            v += TR[pos[orig]] << (4 * (i + 1))
-        b[gi] = v
-    T0, T1, T2 = TAB
-    sa = T0[a[0]] + T1[a[1]] + T2[a[2]]
-    sb = T0[b[0]] + T1[b[1]] + T2[b[2]]
-    h = manh + 2 * (sa if sa > sb else sb)
+    hs = []
+    packs = []
+    for part_i, part in enumerate(PARTS):
+        for tr in (0, 1):
+            s = 0
+            pack = 0
+            for gi, group in enumerate(part):
+                v = 0
+                if tr:
+                    for i, tt in enumerate(group):
+                        v += TR[pos[ORIG[tt]]] << (4 * i)
+                else:
+                    for i, tt in enumerate(group):
+                        v += pos[tt] << (4 * i)
+                s += TABS[3 * part_i + gi][v]
+                pack |= v << (20 * gi)
+            hs.append(manh + 2 * s)
+            packs.append(pack)
+    h0, h1, h2, h3 = hs
+    p0, p1, p2, p3 = packs
+    h = h0
+    if h1 > h:
+        h = h1
+    if h2 > h:
+        h = h2
+    if h3 > h:
+        h = h3
     buckets = BUCKETS
     maxg = MAXG
-    buckets[h][0].append((state, pos[0], 0, manh, a[0], a[1], a[2],
-                           b[0], b[1], b[2]))
+    seen = SEEN
+    touched = []
+    idx = h * 96
+    buckets[idx].append((state, pos[0], -1, h0, h1, h2, h3,
+                         p0, p1, p2, p3))
+    seen[idx] = 1
+    touched.append(idx)
     maxg[h] = 0
     best = {state: 0}
     best_get = best.get
+    moves = MOVES
     f = h
-    adj = ADJ
-    info = INFO
-    tr = TR
-    delta = DELTA
     answer = None
-    while f < 160:
+    while f < 192:
         if maxg[f] < 0:
             f += 1
             continue
-        bf = buckets[f]
-        while maxg[f] >= 0 and not bf[maxg[f]]:
+        base = f * 96
+        while maxg[f] >= 0 and not buckets[base + maxg[f]]:
             maxg[f] -= 1
         if maxg[f] < 0:
             continue
-        state, blank, g, manh, a0, a1, a2, b0, b1, b2 = bf[maxg[f]].pop()
+        (state, blank, prev, h0, h1, h2, h3,
+         p0, p1, p2, p3) = buckets[base + maxg[f]].pop()
+        h = h0
+        if h1 > h:
+            h = h1
+        if h2 > h:
+            h = h2
+        if h3 > h:
+            h = h3
+        g = f - h
         if best_get(state, 999) < g:
             continue
         if state == GOAL:
             answer = g
             break
         ng = g + 1
-        tb = tr[blank]
         bshift = 4 * blank
-        for nb, nshift in adj[blank]:
+        for nb, nshift, mrow in moves[blank]:
+            if nb == prev:
+                continue
             tile = (state >> nshift) & 15
             ns = state ^ (tile << nshift) ^ (tile << bshift)
             if best_get(ns, 999) <= ng:
                 continue
-            d = nb - blank
-            gi, sh, gi1, sh1 = info[tile]
-            na0 = a0 + d
-            na1 = a1 + d
-            na2 = a2 + d
-            if gi == 0:
-                na0 += (-d) << sh
-            elif gi == 1:
-                na1 += (-d) << sh
-            else:
-                na2 += (-d) << sh
-            sa = T0[na0] + T1[na1] + T2[na2]
-            td = tr[nb] - tb
-            nb0 = b0 + td
-            nb1 = b1 + td
-            nb2 = b2 + td
-            if gi1 == 0:
-                nb0 += (-td) << sh1
-            elif gi1 == 1:
-                nb1 += (-td) << sh1
-            else:
-                nb2 += (-td) << sh1
-            sb = T0[nb0] + T1[nb1] + T2[nb2]
-            nmanh = manh + delta[tile][blank * 16 + nb]
-            nh = nmanh + 2 * (sa if sa > sb else sb)
-            best[ns] = ng
+            (dmanh, t0, di0, dp0, s200, t1, di1, dp1, s201,
+             t2, di2, dp2, s202, t3, di3, dp3, s203) = mrow[tile]
+            o = (p0 >> s200) & 0xFFFFF
+            nh0 = h0 + dmanh + ((t0[o + di0] - t0[o]) << 1)
+            np0 = p0 + dp0
+            o = (p1 >> s201) & 0xFFFFF
+            nh1 = h1 + dmanh + ((t1[o + di1] - t1[o]) << 1)
+            np1 = p1 + dp1
+            o = (p2 >> s202) & 0xFFFFF
+            nh2 = h2 + dmanh + ((t2[o + di2] - t2[o]) << 1)
+            np2 = p2 + dp2
+            o = (p3 >> s203) & 0xFFFFF
+            nh3 = h3 + dmanh + ((t3[o + di3] - t3[o]) << 1)
+            np3 = p3 + dp3
+            nh = nh0
+            if nh1 > nh:
+                nh = nh1
+            if nh2 > nh:
+                nh = nh2
+            if nh3 > nh:
+                nh = nh3
             bf2 = ng + nh
-            buckets[bf2][ng].append((ns, nb, ng, nmanh, na0, na1, na2,
-                                      nb0, nb1, nb2))
+            best[ns] = ng
+            idx = bf2 * 96 + ng
+            if not seen[idx]:
+                seen[idx] = 1
+                touched.append(idx)
+            buckets[idx].append((ns, nb, blank, nh0, nh1, nh2, nh3,
+                                 np0, np1, np2, np3))
             if ng > maxg[bf2]:
                 maxg[bf2] = ng
-    for ff in range(h, 160):
-        row = buckets[ff]
-        for gg in range(96):
-            if row[gg]:
-                row[gg].clear()
+            if bf2 < f:
+                f = bf2
+    for idx in touched:
+        buckets[idx].clear()
+        seen[idx] = 0
+    for ff in range(192):
         maxg[ff] = -1
     return answer
 
 
 def main():
-    load_tables()
-    name = os.listdir("/input")[0]
-    with open(os.path.join("/input", name), "rb") as fh:
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR", "/input")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    name = os.listdir(in_dir)[0]
+    with open(os.path.join(in_dir, name), "rb") as fh:
         nums = list(map(int, fh.read().split()))
     answers = []
     for i in range(0, len(nums), 16):
         answers.append(str(solve(nums[i:i + 16])))
-    os.makedirs("/output", exist_ok=True)
-    out = os.path.join("/output", name.rsplit(".", 1)[0] + ".out")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, name.rsplit(".", 1)[0] + ".out")
     with open(out, "w", encoding="utf-8") as fh:
         fh.write("\n".join(answers) + "\n")
 
